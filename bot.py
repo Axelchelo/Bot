@@ -30,6 +30,35 @@ ROOT = Path(__file__).resolve().parent
 ENGINE = ROOT / "engine"
 DEOB_JS = ENGINE / "deob.js"
 MULTI_DEOB = ENGINE / "multi" / "deob.py"
+
+def ensure_executables():
+    """Make sure luau binaries are executable (Railway/git often drops +x)."""
+    candidates = [
+        ENGINE / "bin" / "luau",
+        ENGINE / "bin" / "luau-ast",
+        ENGINE / "multi" / "bin" / "luau",
+        ENGINE / "multi" / "bin" / "luau-ast",
+    ]
+    for p in candidates:
+        try:
+            if p.is_file():
+                p.chmod(p.stat().st_mode | 0o111)
+        except Exception as exc:
+            log.warning("chmod %s failed: %s", p, exc)
+
+
+def resolve_luau_bin() -> Path:
+    """Prefer a working executable luau."""
+    ensure_executables()
+    for p in (ENGINE / "bin" / "luau", ENGINE / "multi" / "bin" / "luau"):
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    # last resort: whatever exists
+    for p in (ENGINE / "bin" / "luau", ENGINE / "multi" / "bin" / "luau"):
+        if p.is_file():
+            return p
+    return ENGINE / "bin" / "luau"
+
 NODE = os.environ.get("NODE_BIN", "node")
 MAX_INPUT = int(os.environ.get("MAX_INPUT_BYTES", str(3 * 1024 * 1024)))
 DEFAULT_TIMEOUT = int(os.environ.get("DEOB_TIMEOUT", "55"))
@@ -190,6 +219,7 @@ def simple_minify(src: str) -> str:
 # ─── runners ───────────────────────────────────────────────────────
 
 def run_luraph(source: str, *, mode: str = "full", plugin: Optional[str] = None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    ensure_executables()
     if not DEOB_JS.is_file():
         return {"ok": False, "error": "engine/deob.js missing"}
     timeout = max(15, min(int(timeout), 90))
@@ -301,6 +331,7 @@ def extract_constants_from_protos(protos_text: str) -> str:
 
 def run_multi(source: str, *, obfuscator: str, mode: str = "full", timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Run engine/multi/deob.py (IronBrew1, luraph_v15, generic)."""
+    ensure_executables()
     if not MULTI_DEOB.is_file():
         return {"ok": False, "error": "engine/multi/deob.py missing"}
     timeout = max(15, min(int(timeout), 90))
@@ -310,7 +341,32 @@ def run_multi(source: str, *, obfuscator: str, mode: str = "full", timeout: int 
         out = work / "output.lua"
         inp.write_text(source, encoding="utf-8", errors="replace")
         env = os.environ.copy()
-        env["PATH"] = str(ENGINE / "multi" / "bin") + os.pathsep + str(ENGINE / "bin") + os.pathsep + env.get("PATH", "")
+        # ENGINE/bin first (usually has +x after chmod); multi/bin second
+        env["PATH"] = str(ENGINE / "bin") + os.pathsep + str(ENGINE / "multi" / "bin") + os.pathsep + env.get("PATH", "")
+        # If multi/bin/luau is not executable, copy/symlink from ENGINE/bin
+        multi_luau = ENGINE / "multi" / "bin" / "luau"
+        main_luau = ENGINE / "bin" / "luau"
+        try:
+            multi_luau.parent.mkdir(parents=True, exist_ok=True)
+            if main_luau.is_file():
+                if multi_luau.exists() or multi_luau.is_symlink():
+                    try:
+                        multi_luau.unlink()
+                    except Exception:
+                        pass
+                shutil.copy2(main_luau, multi_luau)
+                multi_luau.chmod(multi_luau.stat().st_mode | 0o111)
+            if (ENGINE / "bin" / "luau-ast").is_file():
+                ma = ENGINE / "multi" / "bin" / "luau-ast"
+                if ma.exists() or ma.is_symlink():
+                    try:
+                        ma.unlink()
+                    except Exception:
+                        pass
+                shutil.copy2(ENGINE / "bin" / "luau-ast", ma)
+                ma.chmod(ma.stat().st_mode | 0o111)
+        except Exception as exc:
+            log.warning("luau sync to multi/bin failed: %s", exc)
         cmd = [
             "python3",
             str(MULTI_DEOB),
@@ -463,6 +519,7 @@ async def reply_file(message: discord.Message, title: str, result: dict, filenam
 
 @bot.event
 async def on_ready():
+    ensure_executables()
     log.info("Logged in as %s", bot.user)
     await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name=".help | V4ltrix"))
 
