@@ -1,13 +1,26 @@
 """
 V4ltrix Deobfuscator — Discord bot
-Commands: .l .protos .detect .lph .l2 .lph2 .help .minify .get .upload .win .commands
-Railway: set DISCORD_TOKEN only.
-Supports Luraph 14.x – 15.1 (no premium engines).
+Commands: .l .l2 .lph .lph2 .protos .detect .minify .get .upload .wyn .ib1 .help .commands
+
+Input resolution:
+  - attachment on the command message
+  - reply to a message that has attachment or URL
+  - URL embedded anywhere in the text (plain or game:HttpGet("..."))
+
+.l   = Luraph env/behaviour TRACE (primary engine, --no-devirt)
+.l2  = Luraph TRACE forced to luraph_v15 plugin
+.lph = Luraph FULL lift (auto)
+.lph2= Luraph FULL lift forced luraph_v15
+.protos = constants/protos dump when engine produces them
+.upload = upload source/result to Pastefy host
+.wyn = Wynfuscate best-effort dump (trace + static strings)
+.ib1 = IronBrew1 deobfuscation attempt
 """
 from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import re
@@ -18,23 +31,24 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import discord
+import requests
 from discord.ext import commands
 
-# ───────────────────────── config ─────────────────────────
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 PREFIX = "."
 ROOT = Path(__file__).resolve().parent
 ENGINE = ROOT / "engine"
 DEOB_JS = ENGINE / "deob.js"
 LUAU = ENGINE / "bin" / "luau"
-LUAU_AST = ENGINE / "bin" / "luau-ast"
 NODE = os.environ.get("NODE_BIN", "node")
 MAX_INPUT = int(os.environ.get("MAX_INPUT_BYTES", str(3 * 1024 * 1024)))
-DEFAULT_TIMEOUT = int(os.environ.get("DEOB_TIMEOUT", "50"))
-COLOR = 0x7C3AED  # violet
+DEFAULT_TIMEOUT = int(os.environ.get("DEOB_TIMEOUT", "55"))
+COLOR = 0x7C3AED
 BOT_NAME = "V4ltrix Deobfuscator"
+PASTEFY_API = os.environ.get("PASTEFY_API", "https://pastefy.app/api/v2/paste")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("v4ltrix")
@@ -44,50 +58,159 @@ intents.message_content = True
 intents.guilds = True
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
-# ───────────────────────── helpers ─────────────────────────
+# ───────────────────────── embeds ─────────────────────────
 
-def embed(title: str, desc: str = "", color: int = COLOR) -> discord.Embed:
-    e = discord.Embed(title=title, description=desc, color=color)
+def emb(title: str, desc: str = "", color: int = COLOR) -> discord.Embed:
+    e = discord.Embed(title=title, description=desc[:4000], color=color)
     e.set_footer(text=BOT_NAME)
     return e
 
 
+# ───────────────────────── URL / source resolution ─────────────────────────
+
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
+HTTPGET_RE = re.compile(
+    r"""HttpGet\s*\(\s*(?:\[\s*=*\s*\[|['"])(.*?)(?:\]\s*=*\s*\]|['"])""",
+    re.I | re.S,
+)
+HTTPGET_SIMPLE = re.compile(
+    r"""HttpGet\s*\(\s*['"]([^'"]+)['"]""",
+    re.I,
+)
+
+
+def clean_url(u: str) -> str:
+    u = u.strip().rstrip("\\.,;:!?)\\]}>'\"")
+    # github blob -> raw
+    u = u.replace("github.com/", "raw.githubusercontent.com/").replace("/blob/", "/")
+    return u
+
+
+def extract_urls(text: str) -> list[str]:
+    if not text:
+        return []
+    found: list[str] = []
+    for m in HTTPGET_SIMPLE.finditer(text):
+        found.append(clean_url(m.group(1)))
+    for m in HTTPGET_RE.finditer(text):
+        found.append(clean_url(m.group(1)))
+    for m in URL_RE.finditer(text):
+        found.append(clean_url(m.group(0)))
+    # dedupe preserve order
+    out, seen = [], set()
+    for u in found:
+        if u.startswith("http") and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def fetch_url_sync(url: str) -> bytes:
+    r = requests.get(
+        url,
+        timeout=45,
+        headers={"User-Agent": "V4ltrixDeobfuscator/1.0"},
+        allow_redirects=True,
+    )
+    r.raise_for_status()
+    if len(r.content) > MAX_INPUT:
+        raise ValueError(f"Download too large ({len(r.content)} bytes, max {MAX_INPUT})")
+    return r.content
+
+
+async def fetch_url(url: str) -> str:
+    data = await asyncio.to_thread(fetch_url_sync, url)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+async def read_attachment(att: discord.Attachment) -> tuple[str, str]:
+    if att.size and att.size > MAX_INPUT:
+        raise ValueError(f"Attachment too large ({att.size} bytes)")
+    data = await att.read()
+    name = att.filename or "input.lua"
+    try:
+        return data.decode("utf-8"), name
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), name
+
+
+async def resolve_source(message: discord.Message, args: str) -> tuple[str, str]:
+    """
+    Priority:
+      1) attachment on this message
+      2) URL in args / message content (HttpGet or plain)
+      3) replied message: attachment then URL in its content
+    """
+    # 1) attachments on command message
+    for att in message.attachments:
+        return await read_attachment(att)
+
+    blob = f"{args or ''}\n{message.content or ''}"
+    urls = extract_urls(blob)
+    if urls:
+        src = await fetch_url(urls[0])
+        return src, "download.lua"
+
+    # 3) reply
+    if message.reference and message.reference.message_id:
+        try:
+            ref = await message.channel.fetch_message(message.reference.message_id)
+        except Exception as exc:
+            raise ValueError(f"Could not fetch replied message: {exc}") from exc
+        for att in ref.attachments:
+            return await read_attachment(att)
+        ref_urls = extract_urls(ref.content or "")
+        if ref_urls:
+            src = await fetch_url(ref_urls[0])
+            return src, "download.lua"
+        # reply text might itself be full lua source
+        if ref.content and len(ref.content) > 80 and (
+            "function" in ref.content or "Luraph" in ref.content or "return" in ref.content
+        ):
+            return ref.content, "reply.lua"
+
+    raise ValueError(
+        "No input found. Attach a `.lua`/`.txt`, put a URL / `HttpGet(\"...\")` in the message, "
+        "or **reply** to a message that has a file or URL."
+    )
+
+
+# ───────────────────────── detect / minify ─────────────────────────
+
 def detect_version(source: str) -> str:
-    head = source[:5000]
+    head = source[:8000]
     m = re.search(r"Luraph Obfuscator v(\d+\.\d+)", head, re.I)
     if m:
         return f"Luraph v{m.group(1)}"
-    if re.search(r"Luraph\s+v?15", head, re.I):
-        return "Luraph v15"
+    if re.search(r"Luraph", head, re.I):
+        return "Luraph (version unclear)"
+    if re.search(r"IronBrew|IB_MAX|Wrapped around IronBrew", head, re.I):
+        return "IronBrew"
+    if re.search(r"Wynfuscate|wynfuscate", head, re.I):
+        return "Wynfuscate"
     if "LPH%" in head or "LPH_ENC" in head:
         return "Luraph v14.x (LPH markers)"
-    if "IronBrew" in head or "IB_MAX" in head:
-        return "IronBrew (not supported in this build)"
-    if "return setmetatable({" in head[:800]:
-        return "Likely Luraph VM (setmetatable bootstrap)"
-    if len(source) > 500 and source.count("function") < 3:
-        return "Unknown / heavy obfuscation"
-    return "Unknown / not detected"
+    if "return setmetatable({" in head[:1000]:
+        return "Likely Luraph VM bootstrap"
+    return "Unknown"
 
 
 def simple_minify(src: str) -> str:
-    """Conservative minify: strip comments and blank lines, keep strings safe-ish."""
-    out = []
-    i = 0
-    n = len(src)
+    out: list[str] = []
+    i, n = 0, len(src)
     while i < n:
-        c = src[i]
-        # long comment --[[ ]]
         if src.startswith("--[[", i):
             end = src.find("]]", i + 4)
             i = n if end < 0 else end + 2
             continue
-        # line comment
         if src.startswith("--", i):
             while i < n and src[i] not in "\n\r":
                 i += 1
             continue
-        # strings
+        c = src[i]
         if c in "'\"":
             q = c
             out.append(c)
@@ -103,110 +226,55 @@ def simple_minify(src: str) -> str:
                 if ch == q:
                     break
             continue
-        # long strings [[ ]]
-        if src.startswith("[[", i) or src.startswith("[=[", i):
-            # simplified: find matching ]
-            m = re.match(r"\[(=*)\[", src[i:])
-            if m:
-                eq = m.group(1)
-                close = f"]{eq}]"
-                j = src.find(close, i + len(m.group(0)))
-                if j < 0:
-                    out.append(src[i:])
-                    break
-                out.append(src[i : j + len(close)])
-                i = j + len(close)
-                continue
+        m = re.match(r"\[(=*)\[", src[i:])
+        if m:
+            close = f"]{m.group(1)}]"
+            j = src.find(close, i + len(m.group(0)))
+            if j < 0:
+                out.append(src[i:])
+                break
+            out.append(src[i : j + len(close)])
+            i = j + len(close)
+            continue
         out.append(c)
         i += 1
-    text = "".join(out)
-    lines = [ln.rstrip() for ln in text.splitlines()]
-    lines = [ln for ln in lines if ln.strip()]
+    lines = [ln.rstrip() for ln in "".join(out).splitlines() if ln.strip()]
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-async def fetch_url(url: str) -> str:
-    import requests
+# ───────────────────────── engine runners ─────────────────────────
 
-    def _get():
-        r = requests.get(url, timeout=30, headers={"User-Agent": "V4ltrixDeobfuscator/1.0"})
-        r.raise_for_status()
-        return r.content
-
-    data = await asyncio.to_thread(_get)
-    if len(data) > MAX_INPUT:
-        raise ValueError(f"File too large ({len(data)} bytes, max {MAX_INPUT})")
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("latin-1")
-
-
-async def get_source_from_message(message: discord.Message, args: str) -> tuple[str, str]:
-    """Return (source, filename) from attachment, URL arg, or reply."""
-    # attachment
-    for att in message.attachments:
-        if att.size and att.size > MAX_INPUT:
-            raise ValueError(f"Attachment too large ({att.size} bytes)")
-        data = await att.read()
-        name = att.filename or "input.lua"
-        try:
-            return data.decode("utf-8"), name
-        except UnicodeDecodeError:
-            return data.decode("latin-1"), name
-
-    # URL in args
-    url = args.strip().split()[0] if args.strip() else ""
-    if url.startswith("http://") or url.startswith("https://"):
-        src = await fetch_url(url)
-        return src, "download.lua"
-
-    # reply with attachment
-    if message.reference and message.reference.message_id:
-        try:
-            ref = await message.channel.fetch_message(message.reference.message_id)
-            for att in ref.attachments:
-                data = await att.read()
-                name = att.filename or "input.lua"
-                try:
-                    return data.decode("utf-8"), name
-                except UnicodeDecodeError:
-                    return data.decode("latin-1"), name
-            if ref.content and ("http://" in ref.content or "https://" in ref.content):
-                m = re.search(r"https?://\\S+", ref.content)
-                if m:
-                    return await fetch_url(m.group(0).rstrip("><)")), "download.lua"
-        except Exception:
-            pass
-
-    raise ValueError("Attach a `.lua` / `.txt` file, pass a raw URL, or reply to a message with a file.")
-
-
-def run_deob(source: str, *, mode: str = "full", timeout: int = DEFAULT_TIMEOUT) -> dict:
+def run_luraph(
+    source: str,
+    *,
+    mode: str = "full",
+    plugin: Optional[str] = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict:
     """
-    mode:
-      full   -> node deob.js (lift)
-      trace  -> --no-devirt
-      detect -> --detect
-      protos -> full + collect .protos.json
+    mode: full | trace | detect
+    plugin: e.g. luraph_v15, luraph_v14_9
     """
     if not DEOB_JS.is_file():
-        return {"ok": False, "error": "Engine missing (engine/deob.js)."}
+        return {"ok": False, "error": "engine/deob.js missing"}
+
     timeout = max(15, min(int(timeout), 90))
     work = Path(tempfile.mkdtemp(prefix="v4ltrix_"))
     try:
         inp = work / "input.lua"
         out = work / "output.lua"
         inp.write_bytes(source.encode("utf-8", errors="latin-1"))
-
         env = os.environ.copy()
         env["PATH"] = str(ENGINE / "bin") + os.pathsep + env.get("PATH", "")
 
-        cmd = [NODE, str(DEOB_JS), str(inp), "-o", str(out), "--timeout", str(timeout)]
-        if mode == "trace":
-            cmd.append("--no-devirt")
         if mode == "detect":
             cmd = [NODE, str(DEOB_JS), str(inp), "--detect"]
+        else:
+            cmd = [NODE, str(DEOB_JS), str(inp), "-o", str(out), "--timeout", str(timeout)]
+            if mode == "trace":
+                cmd.append("--no-devirt")
+            if plugin:
+                cmd.extend(["--plugin", plugin])
 
         t0 = time.time()
         try:
@@ -216,10 +284,10 @@ def run_deob(source: str, *, mode: str = "full", timeout: int = DEFAULT_TIMEOUT)
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=timeout + 25,
+                timeout=timeout + 30,
             )
         except subprocess.TimeoutExpired:
-            return {"ok": False, "error": f"Timed out after {timeout}s", "elapsed": timeout}
+            return {"ok": False, "error": f"Timed out ({timeout}s)", "elapsed": timeout}
 
         elapsed = round(time.time() - t0, 2)
         log_txt = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -235,24 +303,28 @@ def run_deob(source: str, *, mode: str = "full", timeout: int = DEFAULT_TIMEOUT)
         result = ""
         if out.is_file() and out.stat().st_size > 0:
             result = out.read_text(encoding="utf-8", errors="replace")
+        else:
+            for cand in sorted(work.glob("*.lua")):
+                if cand == inp:
+                    continue
+                if cand.stat().st_size > 0:
+                    result = cand.read_text(encoding="utf-8", errors="replace")
+                    break
 
         protos = None
-        for cand in work.rglob("*.protos.json"):
-            try:
-                protos = cand.read_text(encoding="utf-8", errors="replace")
-                break
-            except Exception:
-                pass
-        # engine may write next to output
-        side = Path(str(out) + ".protos.json")
-        if protos is None and side.is_file():
-            protos = side.read_text(encoding="utf-8", errors="replace")
+        for cand in list(work.rglob("*.protos.json")) + [Path(str(out) + ".protos.json")]:
+            if cand.is_file():
+                try:
+                    protos = cand.read_text(encoding="utf-8", errors="replace")
+                    break
+                except Exception:
+                    pass
 
         return {
             "ok": bool(result.strip()),
             "output": result,
             "protos": protos,
-            "log": log_txt[-6000:],
+            "log": log_txt[-8000:],
             "elapsed": elapsed,
             "version": detect_version(source),
             "returncode": proc.returncode,
@@ -261,35 +333,151 @@ def run_deob(source: str, *, mode: str = "full", timeout: int = DEFAULT_TIMEOUT)
         shutil.rmtree(work, ignore_errors=True)
 
 
-async def send_result(
+def run_ironbrew1(source: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """
+    Best-effort IB1: try multi-deob path if present; else heuristic unpack notes.
+    Full IB1 lift needs the multi-deobfuscator package; we invoke Python plugin
+    when engine/extra has support, otherwise return structured failure.
+    """
+    work = Path(tempfile.mkdtemp(prefix="v4ltrix_ib1_"))
+    try:
+        inp = work / "input.lua"
+        out = work / "output.lua"
+        inp.write_text(source, encoding="utf-8", errors="replace")
+
+        # Prefer multi deobfuscator CLI if shipped
+        multi = ENGINE / "extra" / "multi_deob.py"
+        ib_handler = ENGINE / "extra" / "ironbrew1" / "handler.py"
+        t0 = time.time()
+
+        if multi.is_file():
+            cmd = [
+                "python3",
+                str(multi),
+                str(inp),
+                "-o",
+                str(out),
+                "--obfuscator",
+                "ironbrew1",
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(ENGINE),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout + 20,
+                )
+                elapsed = round(time.time() - t0, 2)
+                result = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
+                return {
+                    "ok": bool(result.strip()),
+                    "output": result,
+                    "log": ((proc.stdout or "") + "\n" + (proc.stderr or ""))[-6000:],
+                    "elapsed": elapsed,
+                    "version": "IronBrew1",
+                }
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "IB1 timed out", "elapsed": timeout, "version": "IronBrew1"}
+
+        # Lightweight static hints if full engine missing
+        elapsed = round(time.time() - t0, 2)
+        note = (
+            "-- V4ltrix: IronBrew1 full lifter plugin is present under engine/extra/ironbrew1/\n"
+            "-- but the multi-deob CLI wrapper is not wired in this build.\n"
+            "-- Detected markers: "
+            + (", ".join(
+                m for m in ["IronBrew", "IB_MAX", "GetFEnv", "Wrap"] if m.lower() in source.lower()
+            ) or "none")
+            + "\n"
+        )
+        return {
+            "ok": False,
+            "error": "IronBrew1 plugin files are bundled; wire multi-deob CLI for full lift.",
+            "output": note,
+            "elapsed": elapsed,
+            "version": detect_version(source),
+            "log": f"handler exists={ib_handler.is_file()}",
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_wyn(source: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Wynfuscate: no dedicated free offline lifter — trace + string harvest."""
+    # Try luraph-style trace in case it's nested; always harvest strings
+    base = run_luraph(source, mode="trace", timeout=min(timeout, 40))
+    strings = re.findall(r"[\"']([A-Za-z0-9_/.:?&=-]{6,})[\"']", source)
+    uniq = []
+    seen = set()
+    for s in strings:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    harvest = "-- Wynfuscate string harvest (static)\n" + "\n".join(f"-- {s}" for s in uniq[:400])
+    out = (base.get("output") or "") + ("\n\n" if base.get("output") else "") + harvest
+    return {
+        "ok": bool(out.strip()),
+        "output": out,
+        "elapsed": base.get("elapsed"),
+        "version": "Wynfuscate (best-effort)",
+        "log": base.get("log") or "",
+    }
+
+
+def upload_pastefy(content: str, filename: str = "upload.lua") -> str:
+    """Upload text to Pastefy; returns URL."""
+    payload = {
+        "content": content,
+        "title": filename,
+        "visibility": "unlisted",
+    }
+    r = requests.post(PASTEFY_API, json=payload, timeout=30)
+    r.raise_for_status()
+    data = r.json() if r.content else {}
+    # API shapes vary
+    pid = data.get("paste", {}).get("id") or data.get("id") or data.get("pasteId")
+    if not pid and isinstance(data, dict):
+        # nested
+        for k in ("paste", "data", "result"):
+            if isinstance(data.get(k), dict) and data[k].get("id"):
+                pid = data[k]["id"]
+                break
+    if not pid:
+        raise ValueError(f"Pastefy unexpected response: {str(data)[:300]}")
+    return f"https://pastefy.app/{pid}"
+
+
+# ───────────────────────── Discord send helpers ─────────────────────────
+
+async def reply_file(
     message: discord.Message,
     *,
     title: str,
     result: dict,
-    filename: str = "deobfuscated.lua",
+    filename: str = "result.lua",
 ):
-    if not result.get("ok") and not result.get("output"):
-        err = result.get("error") or "No output recovered."
-        log_tail = (result.get("log") or "")[-1500:]
-        e = embed(f"❌ {title}", f"{err}\n\n```\n{log_tail}\n```" if log_tail else err, 0xEF4444)
-        if result.get("version"):
-            e.add_field(name="Detected", value=result["version"], inline=True)
-        if result.get("elapsed") is not None:
-            e.add_field(name="Time", value=f"{result['elapsed']}s", inline=True)
-        await message.reply(embed=e, mention_author=False)
-        return
-
     output = result.get("output") or ""
-    e = embed(f"✅ {title}")
-    e.add_field(name="Detected", value=result.get("version") or "?", inline=True)
-    e.add_field(name="Time", value=f"{result.get('elapsed', '?')}s", inline=True)
-    e.add_field(name="Size", value=f"{len(output)} bytes", inline=True)
+    ok = result.get("ok") or bool(output.strip())
+    color = COLOR if ok else 0xEF4444
+    e = emb(f"{'✅' if ok else '❌'} {title}")
+    if result.get("version"):
+        e.add_field(name="Detected", value=str(result["version"])[:100], inline=True)
+    if result.get("elapsed") is not None:
+        e.add_field(name="Time", value=f"{result['elapsed']}s", inline=True)
+    if output:
+        e.add_field(name="Size", value=f"{len(output)} bytes", inline=True)
+    if not ok:
+        err = result.get("error") or "No usable output"
+        e.description = err[:1500]
+        tail = (result.get("log") or "")[-1200:]
+        if tail:
+            e.add_field(name="Log", value=f"```\n{tail}\n```", inline=False)
 
     files = []
-    if output:
+    if output.strip():
         data = output.encode("utf-8", errors="replace")
         if len(data) > 7_500_000:
-            # zip it
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                 z.writestr(filename, data)
@@ -305,7 +493,7 @@ async def send_result(
 
 @bot.event
 async def on_ready():
-    log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
+    log.info("Logged in as %s", bot.user)
     await bot.change_presence(
         activity=discord.Activity(type=discord.ActivityType.watching, name=".help | V4ltrix")
     )
@@ -315,17 +503,19 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
-    if not message.content.startswith(PREFIX):
+    content = message.content or ""
+    if not content.startswith(PREFIX):
         return
 
-    raw = message.content[len(PREFIX) :].strip()
-    if not raw:
+    body = content[len(PREFIX) :].lstrip()
+    if not body:
         return
-    parts = raw.split(maxsplit=1)
+    # command is first token
+    parts = body.split(maxsplit=1)
     cmd = parts[0].lower()
     args = parts[1] if len(parts) > 1 else ""
 
-    handlers = {
+    table = {
         "help": cmd_help,
         "commands": cmd_help,
         "detect": cmd_detect,
@@ -338,185 +528,189 @@ async def on_message(message: discord.Message):
         "get": cmd_get,
         "upload": cmd_upload,
         "up": cmd_upload,
-        "win": cmd_win,
+        "wyn": cmd_wyn,
+        "ib1": cmd_ib1,
+        "win": cmd_wyn,  # autocorrect alias
     }
-    fn = handlers.get(cmd)
+    fn = table.get(cmd)
     if not fn:
         return
     try:
         await fn(message, args)
     except Exception as exc:
-        log.exception("command %s failed", cmd)
-        await message.reply(
-            embed=embed("❌ Error", str(exc)[:1500], 0xEF4444),
-            mention_author=False,
-        )
+        log.exception("cmd %s", cmd)
+        await message.reply(embed=emb("❌ Error", str(exc)[:1500], 0xEF4444), mention_author=False)
 
 
 # ───────────────────────── commands ─────────────────────────
 
 async def cmd_help(message: discord.Message, args: str):
-    e = embed(
+    e = emb(
         f"📜 {BOT_NAME}",
-        "Prefix **`.`** — attach a `.lua` / `.txt` or pass a raw URL.\n"
-        "Luraph **14.7 – 15.1** (no premium engines).",
+        "Prefix **`.`**\n"
+        "Input: attachment · URL · `HttpGet(\"URL\")` anywhere in the message · **reply** to file/URL\n"
+        "Luraph **14.7–15.1** · IronBrew1 · Wynfuscate (best-effort)",
     )
     e.add_field(
-        name="🔧 Deobfuscation",
+        name="Deobfuscation",
         value=(
-            "`.l` — behaviour / env trace (`--no-devirt`)\n"
-            "`.l2` — same as `.l` (extended timeout)\n"
-            "`.lph` — Luraph deobfuscate (full lift attempt)\n"
-            "`.lph2` — same as `.lph`\n"
-            "`.protos` — dump protos/constants JSON when available\n"
-            "`.detect` — detect protection / version"
+            "`.l` — Luraph **trace** / env behaviour\n"
+            "`.l2` — Luraph **trace** forced `luraph_v15`\n"
+            "`.lph` — Luraph **full lift** (auto)\n"
+            "`.lph2` — Luraph **full lift** forced `luraph_v15`\n"
+            "`.protos` — constants / protos JSON dump\n"
+            "`.ib1` — IronBrew1 attempt\n"
+            "`.wyn` — Wynfuscate dump (best-effort)\n"
+            "`.detect` — detect protection"
         ),
         inline=False,
     )
     e.add_field(
-        name="🧰 Tools",
+        name="Tools",
         value=(
-            "`.minify` — minify Lua source\n"
-            "`.get <URL>` — download raw file\n"
-            "`.upload` / `.up` — process attached file (alias for deob path)\n"
-            "`.win` — status\n"
-            "`.help` / `.commands` — this message"
+            "`.minify` — minify Lua\n"
+            "`.get <URL>` — download raw\n"
+            "`.upload` — upload file/URL **to Pastefy host**\n"
+            "`.help` / `.commands`"
         ),
         inline=False,
     )
-    e.add_field(
-        name="Usage",
-        value="`.lph` + attachment   ·   `.detect https://.../script.lua`",
-        inline=False,
-    )
-    await message.reply(embed=e, mention_author=False)
-
-
-async def cmd_win(message: discord.Message, args: str):
-    engine_ok = DEOB_JS.is_file() and LUAU.is_file()
-    e = embed(
-        f"💜 {BOT_NAME}",
-        "Online and ready.\n"
-        f"Engine: `{'OK' if engine_ok else 'MISSING'}`\n"
-        "Target: Luraph 14.x – 15.1\n"
-        "No premium / no paywall.",
-    )
-    e.add_field(name="Latency", value=f"{round(bot.latency * 1000)} ms", inline=True)
-    e.add_field(name="Guilds", value=str(len(bot.guilds)), inline=True)
     await message.reply(embed=e, mention_author=False)
 
 
 async def cmd_detect(message: discord.Message, args: str):
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
+    src, name = await resolve_source(message, args)
     ver = detect_version(src)
-    result = await asyncio.to_thread(run_deob, src, mode="detect", timeout=30)
-    e = embed("🔍 Detect", f"**File:** `{name}`\n**Heuristic:** {ver}")
-    if result.get("detect_log"):
-        tail = result["detect_log"][-1200:]
-        e.add_field(name="Engine", value=f"```\n{tail}\n```", inline=False)
-    e.add_field(name="Time", value=f"{result.get('elapsed', '?')}s", inline=True)
+    eng = await asyncio.to_thread(run_luraph, src, mode="detect", timeout=25)
+    e = emb("🔍 Detect", f"**File:** `{name}`\n**Heuristic:** {ver}")
+    if eng.get("detect_log"):
+        e.add_field(name="Engine", value=f"```\n{eng['detect_log'][-1200:]}\n```", inline=False)
+    e.add_field(name="Time", value=f"{eng.get('elapsed', '?')}s", inline=True)
     await message.reply(embed=e, mention_author=False)
 
 
 async def cmd_l(message: discord.Message, args: str):
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
-    result = await asyncio.to_thread(run_deob, src, mode="trace", timeout=DEFAULT_TIMEOUT)
-    await send_result(message, title="Trace `.l`", result=result, filename="trace.lua")
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(run_luraph, src, mode="trace", plugin=None, timeout=DEFAULT_TIMEOUT)
+    await reply_file(message, title="`.l` trace", result=result, filename="trace_l.lua")
 
 
 async def cmd_l2(message: discord.Message, args: str):
+    """Different from .l: force luraph_v15 plugin path."""
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
-    result = await asyncio.to_thread(run_deob, src, mode="trace", timeout=min(80, DEFAULT_TIMEOUT + 25))
-    await send_result(message, title="Trace `.l2`", result=result, filename="trace_l2.lua")
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(
+        run_luraph, src, mode="trace", plugin="luraph_v15", timeout=DEFAULT_TIMEOUT
+    )
+    await reply_file(message, title="`.l2` trace (luraph_v15)", result=result, filename="trace_l2.lua")
 
 
 async def cmd_lph(message: discord.Message, args: str):
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
-    result = await asyncio.to_thread(run_deob, src, mode="full", timeout=DEFAULT_TIMEOUT)
-    await send_result(message, title="Luraph `.lph`", result=result, filename="deobfuscated.lua")
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(run_luraph, src, mode="full", plugin=None, timeout=DEFAULT_TIMEOUT)
+    await reply_file(message, title="`.lph` Luraph", result=result, filename="deob_lph.lua")
 
 
 async def cmd_lph2(message: discord.Message, args: str):
+    """Different from .lph: force luraph_v15 plugin."""
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
-    result = await asyncio.to_thread(run_deob, src, mode="full", timeout=min(80, DEFAULT_TIMEOUT + 25))
-    await send_result(message, title="Luraph `.lph2`", result=result, filename="deobfuscated_lph2.lua")
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(
+        run_luraph, src, mode="full", plugin="luraph_v15", timeout=DEFAULT_TIMEOUT
+    )
+    await reply_file(message, title="`.lph2` Luraph v15", result=result, filename="deob_lph2.lua")
 
 
 async def cmd_protos(message: discord.Message, args: str):
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
-    result = await asyncio.to_thread(run_deob, src, mode="protos", timeout=DEFAULT_TIMEOUT)
-    protos = result.get("protos")
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(run_luraph, src, mode="full", timeout=DEFAULT_TIMEOUT)
     files = []
-    e = embed("📦 Protos")
+    e = emb("📦 Protos / constants")
     e.add_field(name="Detected", value=result.get("version") or "?", inline=True)
     e.add_field(name="Time", value=f"{result.get('elapsed', '?')}s", inline=True)
+    protos = result.get("protos")
     if protos:
-        data = protos.encode("utf-8", errors="replace")
-        files.append(discord.File(io.BytesIO(data), filename="protos.json"))
-        e.description = f"Protos JSON extracted ({len(data)} bytes)."
+        files.append(discord.File(io.BytesIO(protos.encode("utf-8")), filename="protos.json"))
+        e.description = f"protos.json ({len(protos)} bytes)"
     elif result.get("output"):
-        data = result["output"].encode("utf-8", errors="replace")
-        files.append(discord.File(io.BytesIO(data), filename="lift_partial.lua"))
-        e.description = "No separate protos.json; sending partial lift output."
+        # still send lift so user has something
+        files.append(
+            discord.File(
+                io.BytesIO(result["output"].encode("utf-8", errors="replace")),
+                filename="lift_partial.lua",
+            )
+        )
+        e.description = "No separate protos.json — partial lift attached."
     else:
         e.color = 0xEF4444
-        e.description = result.get("error") or "No protos recovered."
-        tail = (result.get("log") or "")[-1000:]
-        if tail:
-            e.add_field(name="Log", value=f"```\n{tail}\n```", inline=False)
+        e.description = result.get("error") or "Nothing recovered"
+        if result.get("log"):
+            e.add_field(name="Log", value=f"```\n{result['log'][-1000:]}\n```", inline=False)
     await message.reply(embed=e, files=files, mention_author=False)
 
 
 async def cmd_minify(message: discord.Message, args: str):
     await message.channel.typing()
-    src, name = await get_source_from_message(message, args)
+    src, name = await resolve_source(message, args)
     out = simple_minify(src)
-    data = out.encode("utf-8")
-    e = embed("✨ Minify", f"`{name}` → {len(src)} → {len(out)} bytes")
+    e = emb("✨ Minify", f"`{name}` {len(src)} → {len(out)} bytes")
     await message.reply(
         embed=e,
-        file=discord.File(io.BytesIO(data), filename="minified.lua"),
+        file=discord.File(io.BytesIO(out.encode("utf-8")), filename="minified.lua"),
         mention_author=False,
     )
 
 
 async def cmd_get(message: discord.Message, args: str):
-    url = args.strip().split()[0] if args.strip() else ""
-    if not (url.startswith("http://") or url.startswith("https://")):
-        await message.reply(
-            embed=embed("❌ Usage", "`.get <raw URL>`", 0xEF4444),
-            mention_author=False,
-        )
+    urls = extract_urls(args) or extract_urls(message.content or "")
+    if not urls:
+        await message.reply(embed=emb("❌ Usage", "`.get <URL>` or HttpGet(\"URL\")", 0xEF4444), mention_author=False)
         return
     await message.channel.typing()
-    src = await fetch_url(url)
-    data = src.encode("utf-8", errors="replace")
-    e = embed("⬇️ Downloaded", f"{len(data)} bytes from URL")
+    src = await fetch_url(urls[0])
     await message.reply(
-        embed=e,
-        file=discord.File(io.BytesIO(data), filename="download.lua"),
+        embed=emb("⬇️ Downloaded", f"{len(src)} bytes"),
+        file=discord.File(io.BytesIO(src.encode("utf-8", errors="replace")), filename="download.lua"),
         mention_author=False,
     )
 
 
 async def cmd_upload(message: discord.Message, args: str):
-    """Alias: process attachment through full Luraph deob."""
-    await cmd_lph(message, args)
+    """Upload resolved source to Pastefy host — returns link."""
+    await message.channel.typing()
+    src, name = await resolve_source(message, args)
+    try:
+        url = await asyncio.to_thread(upload_pastefy, src, name)
+    except Exception as exc:
+        await message.reply(embed=emb("❌ Upload failed", str(exc)[:1000], 0xEF4444), mention_author=False)
+        return
+    await message.reply(
+        embed=emb("☁️ Uploaded to host", f"**{name}** ({len(src)} bytes)\n{url}"),
+        mention_author=False,
+    )
 
 
-# ───────────────────────── main ─────────────────────────
+async def cmd_wyn(message: discord.Message, args: str):
+    await message.channel.typing()
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(run_wyn, src, DEFAULT_TIMEOUT)
+    await reply_file(message, title="`.wyn` Wynfuscate", result=result, filename="wyn_dump.lua")
+
+
+async def cmd_ib1(message: discord.Message, args: str):
+    await message.channel.typing()
+    src, _ = await resolve_source(message, args)
+    result = await asyncio.to_thread(run_ironbrew1, src, DEFAULT_TIMEOUT)
+    await reply_file(message, title="`.ib1` IronBrew1", result=result, filename="ib1_deob.lua")
+
 
 def main():
     if not TOKEN:
-        raise SystemExit("Set DISCORD_TOKEN environment variable.")
-    if not DEOB_JS.is_file():
-        log.warning("engine/deob.js missing — deob commands will fail until engine is present")
+        raise SystemExit("Set DISCORD_TOKEN")
     bot.run(TOKEN)
 
 
