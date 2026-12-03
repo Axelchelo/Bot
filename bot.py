@@ -744,7 +744,7 @@ async def cmd_upload(message: discord.Message, args: str):
     await message.channel.typing()
     src, name = await resolve_source(message, args)
     try:
-        url = await asyncio.to_thread(upload_pastefy, src, name)
+        url = await asyncio.to_thread(upload_to_host, src, name)
     except Exception as exc:
         await message.reply(embed=emb("❌ Upload failed", str(exc)[:800], 0xEF4444), mention_author=False)
         return
