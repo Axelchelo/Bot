@@ -554,11 +554,11 @@ async def cmd_help(message: discord.Message, args: str):
     e.add_field(
         name="Deobfuscation",
         value=(
-            "`.l` — Luraph **trace** / env behaviour\n"
-            "`.l2` — Luraph **trace** forced `luraph_v15`\n"
-            "`.lph` — Luraph **full lift** (auto)\n"
-            "`.lph2` — Luraph **full lift** forced `luraph_v15`\n"
-            "`.protos` — constants / protos JSON dump\n"
+            "`.l`— **Trace** Env Loggin\n"
+            "`.l2` — **Trace** Env Loggin\n Forzing"
+            "`.lph` — Luraph **full lift**"
+            "`.lph2` — Luraph **full lift** v2"
+            "`.protos` — constants / protos\n"
             "`.ib1` — IronBrew1 attempt\n"
             "`.wyn` — Wynfuscate dump (best-effort)\n"
             "`.detect` — detect protection"
