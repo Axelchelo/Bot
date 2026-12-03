@@ -470,20 +470,67 @@ def run_wyn(source: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
     }
 
 
-def upload_pastefy(content: str, filename: str = "upload.lua") -> str:
-    r = requests.post(
-        PASTEFY_API,
-        json={"content": content, "title": filename, "visibility": "unlisted"},
-        timeout=30,
-    )
-    r.raise_for_status()
-    data = r.json() if r.content else {}
-    pid = data.get("paste", {}).get("id") or data.get("id")
-    if not pid and isinstance(data.get("paste"), dict):
-        pid = data["paste"].get("id")
-    if not pid:
-        raise ValueError(f"Pastefy bad response: {str(data)[:250]}")
-    return f"https://pastefy.app/{pid}"
+def upload_to_host(content: str, filename: str = "upload.lua") -> str:
+    """Upload text to a public host. Pastefy first, then 0x0.st fallback."""
+    errors = []
+
+    # 1) Pastefy — visibility MUST be UNLISTED/PUBLIC/PRIVATE (uppercase)
+    try:
+        payload = {
+            "type": "PASTE",
+            "title": filename[:120] or "upload.lua",
+            "content": content,
+            "visibility": "UNLISTED",
+            "encrypted": False,
+        }
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        token = os.environ.get("PASTEFY_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        r = requests.post(PASTEFY_API, json=payload, headers=headers, timeout=30)
+        if r.status_code >= 400:
+            errors.append(f"pastefy HTTP {r.status_code}: {r.text[:200]}")
+        else:
+            data = r.json() if r.content else {}
+            paste = data.get("paste") if isinstance(data, dict) else None
+            pid = None
+            raw_url = None
+            if isinstance(paste, dict):
+                pid = paste.get("id")
+                raw_url = paste.get("raw_url")
+            pid = pid or (data.get("id") if isinstance(data, dict) else None)
+            if raw_url and str(raw_url).startswith("http"):
+                return str(raw_url)
+            if pid:
+                return f"https://pastefy.app/{pid}"
+            errors.append(f"pastefy unexpected body: {str(data)[:200]}")
+    except Exception as exc:
+        errors.append(f"pastefy: {exc}")
+
+    # 2) 0x0.st fallback (no account)
+    try:
+        bio = io.BytesIO(content.encode("utf-8", errors="replace"))
+        files = {"file": (filename or "upload.lua", bio, "text/plain")}
+        r = requests.post("https://0x0.st", files=files, timeout=45)
+        if r.status_code < 400 and r.text.strip().startswith("http"):
+            return r.text.strip()
+        errors.append(f"0x0.st HTTP {r.status_code}: {r.text[:200]}")
+    except Exception as exc:
+        errors.append(f"0x0.st: {exc}")
+
+    # 3) catbox fallback
+    try:
+        bio = io.BytesIO(content.encode("utf-8", errors="replace"))
+        files = {"fileToUpload": (filename or "upload.lua", bio, "application/octet-stream")}
+        data = {"reqtype": "fileupload"}
+        r = requests.post("https://catbox.moe/user/api.php", data=data, files=files, timeout=45)
+        if r.status_code < 400 and r.text.strip().startswith("http"):
+            return r.text.strip()
+        errors.append(f"catbox HTTP {r.status_code}: {r.text[:200]}")
+    except Exception as exc:
+        errors.append(f"catbox: {exc}")
+
+    raise ValueError("All upload hosts failed:\n- " + "\n- ".join(errors))
 
 
 async def reply_file(message: discord.Message, title: str, result: dict, filename: str = "result.lua"):
